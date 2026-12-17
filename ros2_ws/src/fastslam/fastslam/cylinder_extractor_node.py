@@ -14,7 +14,7 @@ from visualization_msgs.msg import Marker, MarkerArray
 RADIUS = 0.15        # raggio dei cilindri [m]
 JUMP = 0.10          # salto tra due punti che separa due oggetti [m]
 MIN_POINTS = 5       # punti minimi per cluster
-MAX_DISTANCE = 2.7   # distanza massima di un cilindro [m]
+MAX_DISTANCE = 2.0   # distanza massima di un cilindro [m]
 MAX_ERROR = 0.020    # errore massimo del fit del cerchio [m]
 
 

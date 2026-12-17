@@ -26,6 +26,7 @@ setup(
         'console_scripts': [
             'cylinder_extractor_node = fastslam.cylinder_extractor_node:main',
             'motion_model_node = fastslam.motion_model_node:main',
+            'fastslam_node = fastslam.fastslam_node:main',
         ],
     },
 )
