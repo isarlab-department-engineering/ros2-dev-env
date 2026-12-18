@@ -1,5 +1,13 @@
 #!/usr/bin/env python3
-import json, math, time
+"""
+graph_slam_node.py - Laser-based 2D graph SLAM (scan matching ICP + pose graph GTSAM/iSAM2)
+Corso Autonomous Robotics A.A. 2026/2027 - progetto d'esame (famiglia 3: scan matching + pose graph).
+
+Pipeline:  /odom + /scan -> keyframe -> arco consecutivo (odometria raffinata da ICP)
+           -> loop closure (candidati per prossimita' + ICP + gate) -> iSAM2 -> map->odom, /map, debug, log CSV.
+Log per la valutazione (ATE): <log_file> (CSV) e <log_file>.json (metadati e costo computazionale).
+"""
+import json, math, os, time
 from collections import deque
 import numpy as np
 import gtsam
@@ -17,6 +25,13 @@ from visualization_msgs.msg import Marker, MarkerArray
 from std_msgs.msg import String
 from tf2_ros import TransformBroadcaster
 
+try:
+    from gazebo_msgs.msg import ModelStates
+except ImportError:
+    ModelStates = None
+
+NAN3 = (float('nan'),) * 3
+
 
 def wrap(a):
     return (a + math.pi) % (2 * math.pi) - math.pi
@@ -30,9 +45,43 @@ def to_p2(p):
     return gtsam.Pose2(float(p[0]), float(p[1]), float(p[2]))
 
 
+def interp_hist(h, t):
+    """Interpolazione lineare (angolo con wrap) di una storia [(t,x,y,th)]. None se vuota."""
+    h = list(h)
+    if not h:
+        return None
+    if t >= h[-1][0]:
+        return h[-1][1:4]
+    if t <= h[0][0]:
+        return h[0][1:4]
+    for a, b in zip(h, h[1:]):
+        if a[0] <= t <= b[0]:
+            u = (t - a[0]) / max(b[0] - a[0], 1e-9)
+            return (a[1] + u * (b[1] - a[1]), a[2] + u * (b[2] - a[2]),
+                    wrap(a[3] + u * wrap(b[3] - a[3])))
+    return h[0][1:4]
+
+
+def ate_aligned(P, Q):
+    """ATE (RMSE) dopo allineamento rigido SE(2) (Umeyama, senza scala) di P su Q. P,Q: (n,2)."""
+    P = np.asarray(P, float); Q = np.asarray(Q, float)
+    if len(P) < 3:
+        return float('nan')
+    mp, mq = P.mean(0), Q.mean(0)
+    U, _, Vt = np.linalg.svd((P - mp).T @ (Q - mq))
+    d = np.sign(np.linalg.det(Vt.T @ U.T)) or 1.0
+    R = Vt.T @ np.diag([1.0, d]) @ U.T
+    err = (P - mp) @ R.T + mq - Q
+    return float(np.sqrt(np.mean(np.sum(err ** 2, axis=1))))
+
+
 def icp(src, dst, init, tree=None, iters=40, max_d=0.15, start_d=0.5):
-    """Allinea src su dst. Ritorna T=(x,y,th) pose di src nel frame dst, rmse, frazione inlier.
-    La soglia di accoppiamento scende da start_d a max_d (coarse-to-fine)."""
+    """ICP 2D punto-punto. Ritorna T=(x,y,th) = posa del frame src nel frame dst, rmse, frazione inlier.
+    [VALIDAZIONE] Passo 3 = soluzione in forma chiusa di min sum||R a_k + t - b_k||^2 con SVD della
+    cross-covarianza dei punti centrati (Arun 1987; Besl&McKay 1992); il controllo det<0 evita le
+    riflessioni. La soglia di accoppiamento scende da start_d a max_d (coarse-to-fine) per ridurre i
+    minimi locali. Limiti: convergenza solo locale (serve una buona stima iniziale), nessuna
+    informazione sulla covarianza, degenerazione in corridoi privi di feature."""
     if tree is None:
         tree = cKDTree(dst)
     x, y, th = init
@@ -41,14 +90,14 @@ def icp(src, dst, init, tree=None, iters=40, max_d=0.15, start_d=0.5):
         md = max(max_d, start_d - 0.04 * k)
         c, s = math.cos(th), math.sin(th)
         R = np.array([[c, -s], [s, c]])
-        sp = src @ R.T + np.array([x, y])
-        d, idx = tree.query(sp, distance_upper_bound=md)
+        sp = src @ R.T + np.array([x, y])                      # 1) applica la stima corrente
+        d, idx = tree.query(sp, distance_upper_bound=md)       # 2) vicini piu' prossimi (k-d tree)
         m = np.isfinite(d)
         if m.sum() < 20:
             return (x, y, th), 1e9, 0.0
         a, b = sp[m], dst[idx[m]]
         ca, cb = a.mean(0), b.mean(0)
-        H = (a - ca).T @ (b - cb)
+        H = (a - ca).T @ (b - cb)                              # 3) allineamento ottimo (SVD)
         U, _, Vt = np.linalg.svd(H)
         Rd = Vt.T @ U.T
         if np.linalg.det(Rd) < 0:
@@ -56,7 +105,7 @@ def icp(src, dst, init, tree=None, iters=40, max_d=0.15, start_d=0.5):
             Rd = Vt.T @ U.T
         td = cb - Rd @ ca
         dth = math.atan2(Rd[1, 0], Rd[0, 0])
-        x, y = (Rd @ np.array([x, y]) + td).tolist()
+        x, y = (Rd @ np.array([x, y]) + td).tolist()           # 4) compone la correzione
         th = wrap(th + dth)
         rmse = float(np.sqrt(np.mean(d[m] ** 2)))
         frac = float(m.mean())
@@ -67,10 +116,16 @@ def icp(src, dst, init, tree=None, iters=40, max_d=0.15, start_d=0.5):
 
 class GraphSlam(Node):
     def __init__(self):
+        # use_sim_time=True di default; -p use_sim_time:=false lo sovrascrive (robot reale)
         super().__init__(
             'graph_slam',
             parameter_overrides=[Parameter('use_sim_time', Parameter.Type.BOOL, True)])
-        P = self.declare_parameter
+        self.pnames = []
+
+        def P(name, val):
+            self.declare_parameter(name, val)
+            self.pnames.append(name)
+
         P('odom_frame', 'odom'); P('map_frame', 'map'); P('base_frame', 'base_footprint')
         P('lidar_x', -0.032)
         P('kf_dist', 0.20); P('kf_angle', 0.25)
@@ -81,6 +136,9 @@ class GraphSlam(Node):
         P('icp_max_d', 0.15)
         P('icp_max_rmse', 0.08); P('icp_min_frac', 0.5)
         P('icp_max_jump', 0.08); P('icp_max_dth', 0.10)
+        P('sig_icp_xy', 0.03); P('sig_icp_th', 0.02)
+        P('sig_odom_xy', 0.08); P('sig_odom_th', 0.05)
+        P('sig_lc_xy', 0.05); P('sig_lc_th', 0.03)
         P('lc_enable', True)
         P('lc_radius', 0.8); P('lc_radius_growth', 0.05)
         P('lc_gap', 20); P('lc_every', 3); P('lc_ncand', 3)
@@ -88,18 +146,25 @@ class GraphSlam(Node):
         P('lc_max_jump', 1.0); P('lc_max_dth', 0.5)
         P('lc_max_trans', 0.5)
         P('map_res', 0.05); P('map_size', 20.0); P('map_period', 3.0)
+        # valutazione: ground truth (odom = proxy dall'odometria; topic = nav_msgs/Odometry; model_states = Gazebo)
+        P('gt_source', 'odom'); P('gt_topic', '/ground_truth/odom'); P('gt_name', 'burger')
+        P('log_file', 'ros2_ws/src/graph_slam/log/graph_slam_log.csv'); P('log_period', 10.0)
         g = lambda n: self.get_parameter(n).value
         self.g = g
         self.rng = np.random.default_rng(g('noise_seed'))
 
         self.isam = gtsam.ISAM2(gtsam.ISAM2Params())
         self.est = {}
-        self.odom_kf = []
+        self.odom_kf = []                # posa /odom ai keyframe (nel frame odom)
+        self.dr = []                     # odometria grezza = dead reckoning (rumorosa se noise_enable)
+        self.kf_t = []
+        self.gt_kf = []
         self.scans = []
         self.trees = []
         self.edges = []                  # (i, j, tipo)
         self.dist = [0.0]
-        self.hist = deque(maxlen=600)    # (t, x, y, th)
+        self.hist = deque(maxlen=600)    # /odom (t,x,y,th)
+        self.gt_hist = deque(maxlen=600)
         self.odom_stamp = None
         self.T_mo = gtsam.Pose2()
         self.n_lc = 0
@@ -107,11 +172,21 @@ class GraphSlam(Node):
         self.last_icp = (0.0, 0.0)
         self.last_lc = None
         self.step_ms = 0.0
+        self.step_sum = 0.0
+        self.step_n = 0
         self.have_odom = False
 
         self.tfb = TransformBroadcaster(self)
         self.create_subscription(Odometry, '/odom', self.cb_odom, 50)
         self.create_subscription(LaserScan, '/scan', self.cb_scan, qos_profile_sensor_data)
+        src = g('gt_source')
+        if src == 'topic':
+            self.create_subscription(Odometry, g('gt_topic'), self.cb_gt_odom, 50)
+        elif src == 'model_states':
+            if ModelStates is None:
+                self.get_logger().error('gazebo_msgs non disponibile: ground truth assente')
+            else:
+                self.create_subscription(ModelStates, '/gazebo/model_states', self.cb_gt_ms, 10)
         self.pub_path = self.create_publisher(Path, '/slam/path', 1)
         self.pub_opath = self.create_publisher(Path, '/slam/odom_path', 1)
         self.pub_graph = self.create_publisher(MarkerArray, '/slam/graph', 1)
@@ -122,10 +197,11 @@ class GraphSlam(Node):
         self.create_timer(0.05, self.pub_tf)
         self.create_timer(1.0, self.pub_debug)
         self.create_timer(g('map_period'), self.pub_occ)
-        self.get_logger().info('graph_slam avviato (use_sim_time=%s)' %
-                               self.get_parameter('use_sim_time').value)
+        self.create_timer(g('log_period'), self.save_log)
+        self.get_logger().info('graph_slam avviato (use_sim_time=%s, gt_source=%s)' %
+                               (self.get_parameter('use_sim_time').value, g('gt_source')))
 
-    # ---------- odometria ----------
+    # ---------- ingressi ----------
     def cb_odom(self, m):
         p = m.pose.pose
         t = m.header.stamp.sec + m.header.stamp.nanosec * 1e-9
@@ -133,18 +209,30 @@ class GraphSlam(Node):
         self.odom_stamp = m.header.stamp
         self.have_odom = True
 
-    def odom_at(self, t):
-        h = list(self.hist)
-        if t >= h[-1][0]:
-            q = h[-1]; return gtsam.Pose2(q[1], q[2], q[3])
-        for a, b in zip(h, h[1:]):
-            if a[0] <= t <= b[0]:
-                u = (t - a[0]) / max(b[0] - a[0], 1e-9)
-                return gtsam.Pose2(a[1] + u * (b[1] - a[1]), a[2] + u * (b[2] - a[2]),
-                                   wrap(a[3] + u * wrap(b[3] - a[3])))
-        q = h[0]; return gtsam.Pose2(q[1], q[2], q[3])
+    def cb_gt_odom(self, m):
+        p = m.pose.pose
+        t = m.header.stamp.sec + m.header.stamp.nanosec * 1e-9
+        self.gt_hist.append((t, p.position.x, p.position.y, yaw_from_q(p.orientation)))
+
+    def cb_gt_ms(self, m):
+        names = list(m.name)
+        key = self.g('gt_name')
+        if key in names:
+            k = names.index(key)
+        else:
+            c = [i for i, n in enumerate(names) if key in n]
+            if not c:
+                return
+            k = c[0]
+        p = m.pose[k]
+        t = self.get_clock().now().nanoseconds * 1e-9
+        self.gt_hist.append((t, p.position.x, p.position.y, yaw_from_q(p.orientation)))
 
     def noisy_rel(self, rel):
+        """Moto relativo rumoroso (odometry motion model rot1-trans-rot2, Thrun et al., Probabilistic
+        Robotics cap. 5). [VALIDAZIONE] Si campiona N(0, var) con var = a1*rot^2 + a2*trans^2 per le
+        rotazioni e a3*trans^2 + a4*(rot1^2+rot2^2) per la traslazione; la varianza cresce col moto,
+        come in un'odometria reale. Il rumore e' campionato (non solo modellato)."""
         if not self.g('noise_enable'):
             return rel
         a1, a2, a3, a4 = (self.g(k) for k in ('a1', 'a2', 'a3', 'a4'))
@@ -158,13 +246,19 @@ class GraphSlam(Node):
         r2n = r2 - s(a1 * r2 ** 2 + a2 * t ** 2)
         return gtsam.Pose2(tn * math.cos(r1n), tn * math.sin(r1n), wrap(r1n + r2n))
 
-    # ---------- scan ----------
     def scan_to_pts(self, m):
         r = np.asarray(m.ranges, dtype=float)
         a = m.angle_min + np.arange(len(r)) * m.angle_increment
         ok = np.isfinite(r) & (r > max(m.range_min, 0.12)) & (r < min(m.range_max, self.g('max_range')))
         r, a = r[ok][::self.g('scan_step')], a[ok][::self.g('scan_step')]
         return np.c_[r * np.cos(a) + self.g('lidar_x'), r * np.sin(a)]
+
+    def ref_at(self, ts, O):
+        """Ground truth al tempo ts (o proxy odometrico se gt_source=odom)."""
+        if self.g('gt_source') == 'odom':
+            return (O.x(), O.y(), O.theta())
+        q = interp_hist(self.gt_hist, ts)
+        return q if q is not None else NAN3
 
     def cb_scan(self, m):
         if not self.have_odom:
@@ -174,19 +268,22 @@ class GraphSlam(Node):
         if len(pts) < 30:
             return
         ts = m.header.stamp.sec + m.header.stamp.nanosec * 1e-9
-        O = self.odom_at(ts)
+        q = interp_hist(self.hist, ts)
+        O = to_p2(q)
         if not self.odom_kf:
-            self.add_first(O, pts)
+            self.add_first(O, pts, ts)
             return
         Ok = to_p2(self.odom_kf[-1])
         rel_clean = Ok.between(O)
         if (math.hypot(rel_clean.x(), rel_clean.y()) < self.g('kf_dist')
                 and abs(rel_clean.theta()) < self.g('kf_angle')):
             return
-        self.add_keyframe(O, rel_clean, pts)
+        self.add_keyframe(O, rel_clean, pts, ts)
         self.step_ms = (time.time() - t0) * 1000
+        self.step_sum += self.step_ms; self.step_n += 1
 
-    def add_first(self, O, pts):
+    # ---------- front-end e grafo ----------
+    def add_first(self, O, pts, ts):
         g = gtsam.NonlinearFactorGraph(); v = gtsam.Values()
         g.add(gtsam.PriorFactorPose2(X(0), gtsam.Pose2(),
                                      gtsam.noiseModel.Diagonal.Sigmas(np.array([1e-4] * 3))))
@@ -194,10 +291,13 @@ class GraphSlam(Node):
         self.isam.update(g, v)
         self.est[0] = (0.0, 0.0, 0.0)
         self.odom_kf.append((O.x(), O.y(), O.theta()))
+        self.dr.append((0.0, 0.0, 0.0))
+        self.kf_t.append(ts)
+        self.gt_kf.append(self.ref_at(ts, O))
         self.scans.append(pts); self.trees.append(cKDTree(pts))
         self.update_tmo()
 
-    def add_keyframe(self, O, rel_clean, pts):
+    def add_keyframe(self, O, rel_clean, pts, ts):
         i = len(self.odom_kf)
         rel = self.noisy_rel(rel_clean)
         meas = rel; kind = 'odom'
@@ -210,13 +310,25 @@ class GraphSlam(Node):
             if (rmse < self.g('icp_max_rmse') and frac > self.g('icp_min_frac')
                     and jump < self.g('icp_max_jump') and djth < self.g('icp_max_dth')):
                 meas = to_p2(T); kind = 'icp'
-        sig = np.array([0.03, 0.03, 0.02]) if kind == 'icp' else np.array([0.08, 0.08, 0.05])
+        if kind == 'icp':
+            sig = np.array([self.g('sig_icp_xy'), self.g('sig_icp_xy'), self.g('sig_icp_th')])
+        else:
+            sig = np.array([self.g('sig_odom_xy'), self.g('sig_odom_xy'), self.g('sig_odom_th')])
         init = to_p2(self.est[i - 1]).compose(meas)
         g = gtsam.NonlinearFactorGraph(); v = gtsam.Values()
+        # [VALIDAZIONE] BetweenFactorPose2: residuo r = Log(Z^-1 * (X_{i-1}^-1 * X_i)) in SE(2), pesato
+        # con Sigma^-1/2 (sigma fissi, non derivati dalla qualita' dell'ICP: limite noto).
         g.add(gtsam.BetweenFactorPose2(X(i - 1), X(i), meas, gtsam.noiseModel.Diagonal.Sigmas(sig)))
         v.insert(X(i), init)
+        # [VALIDAZIONE] iSAM2 (Kaess et al. 2012): aggiornamento incrementale del Bayes tree, riaggiorna
+        # solo le variabili interessate invece di riottimizzare l'intero grafo.
         self.isam.update(g, v)
         self.odom_kf.append((O.x(), O.y(), O.theta()))
+        # odometria grezza = dead reckoning degli stessi moti relativi usati come misure (rumorosi se noise_enable)
+        dp = to_p2(self.dr[-1]).compose(rel)
+        self.dr.append((dp.x(), dp.y(), dp.theta()))
+        self.kf_t.append(ts)
+        self.gt_kf.append(self.ref_at(ts, O))
         self.scans.append(pts); self.trees.append(cKDTree(pts))
         self.dist.append(self.dist[-1] + math.hypot(rel_clean.x(), rel_clean.y()))
         self.edges.append((i - 1, i, kind))
@@ -233,6 +345,9 @@ class GraphSlam(Node):
 
     # ---------- loop closure ----------
     def try_loop(self, i):
+        """Data association: candidati per distanza euclidea tra pose stimate (non vicini nel grafo),
+        ICP sui migliori ncand, accettazione con gate su rmse/frac/jump/dth/trans e filtro di ridondanza;
+        vincolo inserito con kernel di Huber (robusto a falsi positivi)."""
         gap, ncand = self.g('lc_gap'), self.g('lc_ncand')
         pi = np.array(self.est[i][:2])
         cands = []
@@ -269,12 +384,13 @@ class GraphSlam(Node):
             self.rej['dist'] += 1; return
         if any(k == 'lc' and abs(a - j) < 8 and abs(b - i) < 8 for a, b, k in self.edges):
             self.rej['ridond'] += 1; return
-        base = gtsam.noiseModel.Diagonal.Sigmas(np.array([0.05, 0.05, 0.03]))
+        base = gtsam.noiseModel.Diagonal.Sigmas(
+            np.array([self.g('sig_lc_xy'), self.g('sig_lc_xy'), self.g('sig_lc_th')]))
         rob = gtsam.noiseModel.Robust.Create(gtsam.noiseModel.mEstimator.Huber.Create(1.345), base)
         g = gtsam.NonlinearFactorGraph()
         g.add(gtsam.BetweenFactorPose2(X(j), X(i), to_p2(T), rob))
         self.isam.update(g, gtsam.Values())
-        for _ in range(3):
+        for _ in range(3):                      # iterazioni extra: il loop sposta molte pose
             self.isam.update()
         self.edges.append((j, i, 'lc'))
         self.n_lc += 1
@@ -284,6 +400,9 @@ class GraphSlam(Node):
 
     # ---------- TF ----------
     def update_tmo(self):
+        """[VALIDAZIONE] REP-105: map->odom = M_k * O_k^-1 (posa stimata del keyframe in map per la posa
+        odom dello stesso keyframe invertita). odom->base_footprint resta pubblicato da Gazebo, quindi
+        map->base = (map->odom)*(odom->base). Tra due keyframe la correzione e' costante."""
         k = len(self.odom_kf) - 1
         self.T_mo = to_p2(self.est[k]).compose(to_p2(self.odom_kf[k]).inverse())
 
@@ -310,6 +429,17 @@ class GraphSlam(Node):
             p.poses.append(ps)
         return p
 
+    def ate_now(self):
+        """ATE online (allineato SE2) di stima e odometria grezza contro la ground truth (o proxy)."""
+        n = len(self.odom_kf)
+        gt = np.array(self.gt_kf)[:, :2]
+        ok = np.isfinite(gt).all(axis=1)
+        if ok.sum() < 3:
+            return float('nan'), float('nan')
+        e = np.array([self.est[i][:2] for i in range(n)])[ok]
+        d = np.array(self.dr)[:, :2][ok]
+        return ate_aligned(e, gt[ok]), ate_aligned(d, gt[ok])
+
     def pub_debug(self):
         if not self.odom_kf:
             return
@@ -328,17 +458,16 @@ class GraphSlam(Node):
                     mk.points.append(Point(x=self.est[b][0], y=self.est[b][1]))
             ma.markers.append(mk)
         self.pub_graph.publish(ma)
-        n = len(self.odom_kf)
-        o = np.array(self.odom_kf)[:, :2]; e = np.array([self.est[i][:2] for i in range(n)])
-        ate = float(np.sqrt(np.mean(np.sum(((e - e[0]) - (o - o[0])) ** 2, axis=1))))
-        st = dict(nodi=n, archi=len(self.edges), loop_closure=self.n_lc,
+        ate_e, ate_d = self.ate_now()
+        st = dict(nodi=len(self.odom_kf), archi=len(self.edges), loop_closure=self.n_lc,
                   archi_icp=sum(1 for x in self.edges if x[2] == 'icp'),
                   archi_odom=sum(1 for x in self.edges if x[2] == 'odom'),
                   rifiuti=self.rej, ultimo_icp_rmse=round(self.last_icp[0], 4),
                   ultimo_icp_frac=round(self.last_icp[1], 3),
                   ultimo_tentativo_lc=self.last_lc,
                   step_ms=round(self.step_ms, 1), percorso_m=round(self.dist[-1], 2),
-                  ate_rmse_vs_odom=round(ate, 4))
+                  ate_slam=round(ate_e, 4), ate_odom_grezza=round(ate_d, 4),
+                  riferimento=self.g('gt_source'))
         self.pub_status.publish(String(data=json.dumps(st)))
 
     def pub_occ(self):
@@ -374,16 +503,45 @@ class GraphSlam(Node):
         m.data = grid.flatten().tolist()
         self.pub_map.publish(m)
 
+    # ---------- log per la valutazione ----------
+    def save_log(self):
+        """CSV per keyframe (traiettoria OTTIMIZZATA finale) + JSON con metadati e costo computazionale."""
+        n = len(self.odom_kf)
+        if n < 2:
+            return
+        path = self.g('log_file')
+        os.makedirs(os.path.dirname(path) or '.', exist_ok=True)
+        with open(path, 'w') as f:
+            f.write('i,t,x_est,y_est,th_est,x_dr,y_dr,th_dr,x_gt,y_gt,th_gt\n')
+            for i in range(n):
+                row = [i, self.kf_t[i], *self.est[i], *self.dr[i], *self.gt_kf[i]]
+                f.write(','.join(repr(float(v)) if k else str(v) for k, v in enumerate(row)) + '\n')
+        ate_e, ate_d = self.ate_now()
+        meta = dict(n_nodes=n, n_edges=len(self.edges), n_lc=self.n_lc, rejects=self.rej,
+                    mean_step_ms=(self.step_sum / self.step_n) if self.step_n else None,
+                    path_m=self.dist[-1], ate_slam_online=ate_e, ate_odom_online=ate_d,
+                    gt_source=self.g('gt_source'),
+                    params={k: self.g(k) for k in self.pnames})
+        with open(path + '.json', 'w') as f:
+            json.dump(meta, f, indent=1)
+
 
 def main():
     rclpy.init()
     node = GraphSlam()
     try:
-        rclpy.spin(node)
+        while rclpy.ok():
+            rclpy.spin_once(node, timeout_sec=0.1)
     except KeyboardInterrupt:
         pass
-    node.destroy_node()
-    rclpy.shutdown()
+    finally:
+        node.save_log()
+        node.get_logger().info('log salvato in %s' % node.g('log_file'))
+        try:
+            node.destroy_node()
+            rclpy.shutdown()
+        except Exception:
+            pass
 
 
 if __name__ == '__main__':
