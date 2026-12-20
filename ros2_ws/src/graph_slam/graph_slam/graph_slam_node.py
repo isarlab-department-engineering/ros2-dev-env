@@ -31,7 +31,10 @@ except ImportError:
     ModelStates = None
 
 NAN3 = (float('nan'),) * 3
+# cartella log accanto allo script: funziona sul PC e nel container (stessa cartella montata)
 
+LOG_DIR = "/home/dfiumicelli/ros2-dev-env/ros2_ws/src/graph_slam/graph_slam/log/singola_run"
+DEFAULT_LOG = os.path.join(LOG_DIR, 'graph_slam_log.csv')
 
 def wrap(a):
     return (a + math.pi) % (2 * math.pi) - math.pi
@@ -145,10 +148,12 @@ class GraphSlam(Node):
         P('lc_max_rmse', 0.04); P('lc_min_frac', 0.6)
         P('lc_max_jump', 1.0); P('lc_max_dth', 0.5)
         P('lc_max_trans', 0.5)
+        P('map_enable', True)
+        P('map_png', True)     # a fine corsa salva <log_file senza .csv>_map.png
         P('map_res', 0.05); P('map_size', 20.0); P('map_period', 3.0)
         # valutazione: ground truth (odom = proxy dall'odometria; topic = nav_msgs/Odometry; model_states = Gazebo)
         P('gt_source', 'odom'); P('gt_topic', '/ground_truth/odom'); P('gt_name', 'burger')
-        P('log_file', 'ros2_ws/src/graph_slam/log/graph_slam_log.csv'); P('log_period', 10.0)
+        P('log_file', DEFAULT_LOG); P('log_period', 10.0)
         g = lambda n: self.get_parameter(n).value
         self.g = g
         self.rng = np.random.default_rng(g('noise_seed'))
@@ -175,6 +180,7 @@ class GraphSlam(Node):
         self.step_sum = 0.0
         self.step_n = 0
         self.have_odom = False
+        self.logodds = None; self.map_n = 0; self.map_dirty = True; self.map_ms = 0.0
 
         self.tfb = TransformBroadcaster(self)
         self.create_subscription(Odometry, '/odom', self.cb_odom, 50)
@@ -395,6 +401,7 @@ class GraphSlam(Node):
         self.edges.append((j, i, 'lc'))
         self.n_lc += 1
         self.refresh()
+        self.map_dirty = True          # le pose sono cambiate: la mappa va ricostruita
         self.get_logger().info(
             f'Loop closure {j}->{i} rmse={rmse:.3f} frac={frac:.2f} salto={jump:.3f} m trans={trans:.2f} m')
 
@@ -465,52 +472,93 @@ class GraphSlam(Node):
                   rifiuti=self.rej, ultimo_icp_rmse=round(self.last_icp[0], 4),
                   ultimo_icp_frac=round(self.last_icp[1], 3),
                   ultimo_tentativo_lc=self.last_lc,
-                  step_ms=round(self.step_ms, 1), percorso_m=round(self.dist[-1], 2),
+                  step_ms=round(self.step_ms, 1), map_ms=round(self.map_ms, 1), percorso_m=round(self.dist[-1], 2),
                   ate_slam=round(ate_e, 4), ate_odom_grezza=round(ate_d, 4),
                   riferimento=self.g('gt_source'))
         self.pub_status.publish(String(data=json.dumps(st)))
 
+    def integrate_scan(self, i, lo=None):
+        lo = self.logodds if lo is None else lo
+        res, size = self.g('map_res'), self.g('map_size')
+        n = int(size / res); half = size / 2; rmax = self.g('max_range')
+        x, y, th = self.est[i]
+        c, s = math.cos(th), math.sin(th)
+        w = self.scans[i] @ np.array([[c, s], [-s, c]]) + np.array([x, y])
+        o = np.array([x, y]); v = w - o
+        r = np.linalg.norm(v, axis=1); u = v / np.maximum(r, 1e-6)[:, None]
+        ks = np.arange(0.0, rmax, res)
+        Pk = o + u[None, :, :] * ks[:, None, None]
+        ix = ((Pk[..., 0] + half) / res).astype(int); iy = ((Pk[..., 1] + half) / res).astype(int)
+        ok = (ks[:, None] < (r[None, :] - res)) & (ix >= 0) & (ix < n) & (iy >= 0) & (iy < n)
+        flat = lo.reshape(-1)
+        flat -= 0.1 * np.bincount(iy[ok] * n + ix[ok], minlength=n * n)
+        hx = ((w[:, 0] + half) / res).astype(int); hy = ((w[:, 1] + half) / res).astype(int)
+        hk = (hx >= 0) & (hx < n) & (hy >= 0) & (hy < n)
+        flat += 0.9 * np.bincount(hy[hk] * n + hx[hk], minlength=n * n)
+
     def pub_occ(self):
-        if not self.odom_kf:
+        """Mappa incrementale: integra solo i keyframe nuovi; ricostruisce da zero dopo una loop closure."""
+        if not self.g('map_enable') or not self.odom_kf:
             return
+        t0 = time.time()
         res, size = self.g('map_res'), self.g('map_size')
         n = int(size / res); half = size / 2
-        rmax = self.g('max_range')
-        logodds = np.zeros((n, n), dtype=np.float32)
-        for i, pts in enumerate(self.scans):
-            x, y, th = self.est[i]
-            c, s = math.cos(th), math.sin(th)
-            w = pts @ np.array([[c, s], [-s, c]]) + np.array([x, y])
-            o = np.array([x, y]); v = w - o
-            r = np.linalg.norm(v, axis=1); u = v / np.maximum(r, 1e-6)[:, None]
-            for k in np.arange(0.0, rmax, res):
-                mk = k < r - res
-                f = o + u[mk] * k
-                ix = ((f[:, 0] + half) / res).astype(int); iy = ((f[:, 1] + half) / res).astype(int)
-                kk = (ix >= 0) & (ix < n) & (iy >= 0) & (iy < n)
-                np.add.at(logodds, (iy[kk], ix[kk]), -0.1)
-            ix = ((w[:, 0] + half) / res).astype(int); iy = ((w[:, 1] + half) / res).astype(int)
-            kk = (ix >= 0) & (ix < n) & (iy >= 0) & (iy < n)
-            np.add.at(logodds, (iy[kk], ix[kk]), 0.9)
+        if self.logodds is None or self.map_dirty:
+            self.logodds = np.zeros((n, n), np.float32); self.map_n = 0; self.map_dirty = False
+        for i in range(self.map_n, len(self.scans)):
+            self.integrate_scan(i)
+        self.map_n = len(self.scans)
         grid = np.full((n, n), -1, dtype=np.int8)
-        grid[logodds < -0.3] = 0
-        grid[logodds > 0.5] = 100
+        grid[self.logodds < -0.3] = 0
+        grid[self.logodds > 0.5] = 100
         m = OccupancyGrid()
         m.header.frame_id = self.g('map_frame'); m.header.stamp = self.get_clock().now().to_msg()
         m.info.resolution = res; m.info.width = n; m.info.height = n
         m.info.origin.position.x = -half; m.info.origin.position.y = -half
         m.info.origin.orientation.w = 1.0
-        m.data = grid.flatten().tolist()
+        m.data = grid.ravel().tolist()
         self.pub_map.publish(m)
+        self.map_ms = (time.time() - t0) * 1000
+
+    def export_map_png(self, path):
+        """Mappa finale dalle pose OTTIMIZZATE -> PNG (bianco=libero, nero=occupato, grigio=ignoto)."""
+        try:
+            import matplotlib
+            matplotlib.use('Agg')
+            import matplotlib.pyplot as plt
+        except ImportError:
+            print('[graph_slam] matplotlib assente: PNG della mappa non creato', flush=True)
+            return
+        res, size = self.g('map_res'), self.g('map_size')
+        n = int(size / res); half = size / 2
+        lo = np.zeros((n, n), np.float32)
+        for i in range(len(self.scans)):
+            self.integrate_scan(i, lo)
+        img = np.full((n, n), 205, np.uint8)
+        img[lo < -0.3] = 254
+        img[lo > 0.5] = 0
+        known = np.argwhere(img != 205)
+        if len(known) == 0:
+            return
+        (r0, c0), (r1, c1) = known.min(0), known.max(0)
+        mg = 10
+        r0, c0 = max(r0 - mg, 0), max(c0 - mg, 0)
+        r1, c1 = min(r1 + mg, n - 1), min(c1 + mg, n - 1)
+        ext = [-half + c0 * res, -half + (c1 + 1) * res, -half + r0 * res, -half + (r1 + 1) * res]
+        fig = plt.figure(figsize=(6, 6))
+        plt.imshow(img[r0:r1 + 1, c0:c1 + 1], cmap='gray', vmin=0, vmax=255, origin='lower', extent=ext)
+        plt.xlabel('x [m] (frame map)'); plt.ylabel('y [m]'); plt.title('Mappa ricostruita')
+        plt.savefig(path, dpi=200, bbox_inches='tight')
+        plt.close(fig)
 
     # ---------- log per la valutazione ----------
-    def save_log(self):
+    def save_log(self, final=False):
         """CSV per keyframe (traiettoria OTTIMIZZATA finale) + JSON con metadati e costo computazionale."""
         n = len(self.odom_kf)
         if n < 2:
             return
         path = self.g('log_file')
-        os.makedirs(os.path.dirname(path) or '.', exist_ok=True)
+        os.makedirs(os.path.dirname(os.path.abspath(path)), exist_ok=True)
         with open(path, 'w') as f:
             f.write('i,t,x_est,y_est,th_est,x_dr,y_dr,th_dr,x_gt,y_gt,th_gt\n')
             for i in range(n):
@@ -524,6 +572,8 @@ class GraphSlam(Node):
                     params={k: self.g(k) for k in self.pnames})
         with open(path + '.json', 'w') as f:
             json.dump(meta, f, indent=1)
+        if final and self.g('map_png'):
+            self.export_map_png(os.path.splitext(path)[0] + '_map.png')
 
 
 def main():
@@ -535,8 +585,8 @@ def main():
     except KeyboardInterrupt:
         pass
     finally:
-        node.save_log()
-        node.get_logger().info('log salvato in %s' % node.g('log_file'))
+        node.save_log(final=True)
+        print('[graph_slam] log salvato in %s' % node.g('log_file'), flush=True)
         try:
             node.destroy_node()
             rclpy.shutdown()

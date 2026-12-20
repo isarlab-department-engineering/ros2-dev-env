@@ -1,19 +1,19 @@
 {
  "n_nodes": 157,
- "n_edges": 166,
- "n_lc": 10,
+ "n_edges": 167,
+ "n_lc": 11,
  "rejects": {
   "nocand": 26,
   "rmse": 4,
   "frac": 0,
   "jump": 0,
   "dist": 2,
-  "ridond": 10
+  "ridond": 9
  },
- "mean_step_ms": 12.263033634577042,
- "path_m": 28.141409673929235,
- "ate_slam_online": 0.03532573312758445,
- "ate_odom_online": 0.5613561784376994,
+ "mean_step_ms": 12.011121480892866,
+ "path_m": 28.141311265540434,
+ "ate_slam_online": 0.0462969434867244,
+ "ate_odom_online": 0.556515464530714,
  "gt_source": "model_states",
  "params": {
   "odom_frame": "odom",
@@ -53,6 +53,8 @@
   "lc_max_jump": 1.0,
   "lc_max_dth": 0.5,
   "lc_max_trans": 0.5,
+  "map_enable": false,
+  "map_png": true,
   "map_res": 0.05,
   "map_size": 20.0,
   "map_period": 3.0,

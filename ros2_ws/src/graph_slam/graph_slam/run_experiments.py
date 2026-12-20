@@ -30,7 +30,7 @@ EXTRA = {                    # parametri del nodo uguali per tutte le corse
 }
 RUN_BASELINE = True          # corsa con i parametri di default (tag 'baseline')
 SWEEPS = [                   # analisi di sensibilita': (parametro, [valori]); [] per saltarla
-    ('lc_max_trans', [0.3, 0.7, 1.0]),
+    ('kf_dist', [0.01, 0.05, 0.10, 0.40]),
 ]
 SKIP_EXISTING = True         # salta le corse gia' completate (file .done): permette di riprendere
 RUN_EVALUATE = True          # alla fine lancia evaluate.py
