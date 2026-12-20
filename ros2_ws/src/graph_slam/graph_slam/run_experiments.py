@@ -21,7 +21,7 @@ from pathlib import Path
 
 # ======================== CONFIGURAZIONE ========================
 BAG_NAME = 'run2'            # nome della bag dentro bags/ (None = la piu' recente)
-SEEDS = 4                   # corse per configurazione (semi 0..SEEDS-1)
+SEEDS = 10                   # corse per configurazione (semi 0..SEEDS-1)
 NOISE = True                 # True: odometria rumorosa (corse stocastiche); False: 1 sola corsa per config.
                              # Il riferimento e' /odom pulita: con NOISE=False l'ATE dell'odometria grezza e' ~0
 RATE = 1.0                   # velocita' di riproduzione della bag (1.0 consigliata)
