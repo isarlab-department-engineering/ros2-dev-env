@@ -12,7 +12,7 @@ def generate_launch_description():
     gazebo_ros = get_package_share_directory('gazebo_ros')
     turtlebot3_gazebo = get_package_share_directory('turtlebot3_gazebo')
     turtlebot3_description = get_package_share_directory('turtlebot3_description')
-    world = '/workspace/ros2_ws/src/graph_slam/worlds/turtlebot3_world_gt.world'
+    world = os.path.join(turtlebot3_gazebo, 'worlds', 'turtlebot3_world.world')
     model = os.path.join(turtlebot3_gazebo, 'models', 'turtlebot3_burger', 'model.sdf')
     urdf = os.path.join(turtlebot3_description, 'urdf', 'turtlebot3_burger.urdf')
 

@@ -1,5 +1,7 @@
 #!/usr/bin/env python3
-"""evaluate.py - ATE di SLAM e odometria grezza contro la ground truth (allineamento rigido SE(2)).
+"""evaluate.py - ATE di SLAM e odometria grezza contro il riferimento (allineamento rigido SE(2)).
+Il riferimento (colonne x_gt, y_gt) e' la posa di /odom pulita; l'odometria grezza e' il dead reckoning
+del nodo, rumoroso solo se noise_enable=true: senza rumore ate_odom e' ~0 e non va interpretato.
 Legge tutti i CSV in <cartella dello script>/log/ e scrive i risultati in <log>/results/.
 Uso:  python3 evaluate.py            (cartella di default)
       python3 evaluate.py altra/cartella
@@ -38,7 +40,8 @@ def load(path):
     a_e, m_e, A_e = ate(est, gt)
     a_d, m_d, A_d = ate(dr, gt)
     meta = json.load(open(str(path) + '.json')) if os.path.exists(str(path) + '.json') else {}
-    res = dict(ate_slam=a_e, ate_slam_max=m_e, ate_odom=a_d, ate_odom_max=m_d,
+    res = dict(noise=meta.get('params', {}).get('noise_enable'),
+               ate_slam=a_e, ate_slam_max=m_e, ate_odom=a_d, ate_odom_max=m_d,
                n_lc=meta.get('n_lc'), step_ms=meta.get('mean_step_ms'), path_m=meta.get('path_m'))
     return res, (A_e, A_d, gt)
 
@@ -62,6 +65,8 @@ def main():
     if not rows:
         sys.exit(f'nessun log valido in {log}')
     df = pd.DataFrame(rows)
+    if (df['noise'] == False).any():
+        print('ATTENZIONE: corse con noise_enable=false: ate_odom non e\' significativo (riferimento = /odom)')
     df.to_csv(out / 'per_run.csv', index=False)
     agg = df.groupby('tag').agg(
         runs=('seed', 'count'),

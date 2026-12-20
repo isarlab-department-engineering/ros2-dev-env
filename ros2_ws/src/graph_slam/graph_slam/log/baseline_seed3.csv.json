@@ -1,24 +1,23 @@
 {
  "n_nodes": 157,
- "n_edges": 168,
- "n_lc": 12,
+ "n_edges": 169,
+ "n_lc": 13,
  "rejects": {
   "nocand": 24,
   "rmse": 3,
   "frac": 0,
   "jump": 0,
   "dist": 2,
-  "ridond": 11
+  "ridond": 10
  },
- "mean_step_ms": 11.696933171687983,
- "path_m": 28.139949366868322,
- "ate_slam_online": 0.026835973812152976,
- "ate_odom_online": 0.4364004765068764,
- "gt_source": "model_states",
+ "mean_step_ms": 11.97112065095168,
+ "path_m": 28.141321432841156,
+ "ate_slam_online": 0.023833598011797824,
+ "ate_odom_online": 0.43261916569591674,
+ "gt_source": "odom",
  "params": {
   "odom_frame": "odom",
   "map_frame": "map",
-  "base_frame": "base_footprint",
   "lidar_x": -0.032,
   "kf_dist": 0.2,
   "kf_angle": 0.25,
@@ -58,9 +57,6 @@
   "map_res": 0.05,
   "map_size": 20.0,
   "map_period": 3.0,
-  "gt_source": "model_states",
-  "gt_topic": "/ground_truth/odom",
-  "gt_name": "burger",
   "log_file": "/home/dfiumicelli/ros2-dev-env/ros2_ws/src/graph_slam/graph_slam/log/baseline_seed3.csv",
   "log_period": 10.0
  }

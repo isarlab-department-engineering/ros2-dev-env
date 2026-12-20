@@ -21,12 +21,12 @@ from pathlib import Path
 
 # ======================== CONFIGURAZIONE ========================
 BAG_NAME = 'run2'            # nome della bag dentro bags/ (None = la piu' recente)
-SEEDS = 10                   # corse per configurazione (semi 0..SEEDS-1)
-NOISE = True                 # True: odometria rumorosa (corse stocastiche); False: 1 sola corsa per config
+SEEDS = 4                   # corse per configurazione (semi 0..SEEDS-1)
+NOISE = True                 # True: odometria rumorosa (corse stocastiche); False: 1 sola corsa per config.
+                             # Il riferimento e' /odom pulita: con NOISE=False l'ATE dell'odometria grezza e' ~0
 RATE = 1.0                   # velocita' di riproduzione della bag (1.0 consigliata)
 EXTRA = {                    # parametri del nodo uguali per tutte le corse
-    'gt_source': 'model_states',
-    'map_enable': 'false',
+    'map_enable': 'false',   # il riferimento (ground truth) e' sempre /odom: nessun parametro da passare
 }
 RUN_BASELINE = True          # corsa con i parametri di default (tag 'baseline')
 SWEEPS = [                   # analisi di sensibilita': (parametro, [valori]); [] per saltarla
@@ -87,10 +87,6 @@ def checks(bag):
         fail('Gazebo e\' ancora in esecuzione: spegni la simulazione (./stop.sh) prima delle corse')
     info = bag_info(bag)
     need = ['/odom', '/scan']
-    if EXTRA.get('gt_source') == 'model_states':
-        need.append('/gazebo/model_states')
-    elif EXTRA.get('gt_source') == 'topic':
-        need.append(EXTRA.get('gt_topic', '/ground_truth/odom'))
     missing = [t for t in need if t not in info]
     if missing:
         fail(f'topic assenti nella bag {bag.name}: {missing}')

@@ -25,15 +25,28 @@ from visualization_msgs.msg import Marker, MarkerArray
 from std_msgs.msg import String
 from tf2_ros import TransformBroadcaster
 
-try:
-    from gazebo_msgs.msg import ModelStates
-except ImportError:
-    ModelStates = None
+from pathlib import Path as FilePath
+from ament_index_python.packages import get_package_prefix
 
-NAN3 = (float('nan'),) * 3
-# cartella log accanto allo script: funziona sul PC e nel container (stessa cartella montata)
+def find_source_package():
+    # Quando si esegue il file dalla cartella sorgente o con symlink-install.
+    source_package = FilePath(__file__).resolve().parent.parent
+    if (source_package / 'package.xml').is_file():
+        return source_package
 
-LOG_DIR = "/home/dfiumicelli/ros2-dev-env/ros2_ws/src/graph_slam/graph_slam/log/singola_run"
+    # Install standard colcon: <workspace>/install[/<package>].
+    prefix = FilePath(get_package_prefix('graph_slam')).resolve()
+    for path in (prefix, *prefix.parents):
+        if path.name == 'install':
+            candidate = path.parent / 'src' / 'graph_slam'
+            if (candidate / 'package.xml').is_file():
+                return candidate
+
+    raise RuntimeError(
+        'Non trovo il sorgente di graph_slam nella cartella src del workspace'
+    )
+
+LOG_DIR = str(find_source_package() / 'graph_slam' / 'log' / 'singola_run')
 DEFAULT_LOG = os.path.join(LOG_DIR, 'graph_slam_log.csv')
 
 def wrap(a):
@@ -129,7 +142,7 @@ class GraphSlam(Node):
             self.declare_parameter(name, val)
             self.pnames.append(name)
 
-        P('odom_frame', 'odom'); P('map_frame', 'map'); P('base_frame', 'base_footprint')
+        P('odom_frame', 'odom'); P('map_frame', 'map')
         P('lidar_x', -0.032)
         P('kf_dist', 0.20); P('kf_angle', 0.25)
         P('scan_step', 2); P('max_range', 3.5)
@@ -151,8 +164,7 @@ class GraphSlam(Node):
         P('map_enable', True)
         P('map_png', True)     # a fine corsa salva <log_file senza .csv>_map.png
         P('map_res', 0.05); P('map_size', 20.0); P('map_period', 3.0)
-        # valutazione: ground truth (odom = proxy dall'odometria; topic = nav_msgs/Odometry; model_states = Gazebo)
-        P('gt_source', 'odom'); P('gt_topic', '/ground_truth/odom'); P('gt_name', 'burger')
+        # valutazione: la posa di riferimento (ground truth) e' la posa di /odom ai keyframe
         P('log_file', DEFAULT_LOG); P('log_period', 10.0)
         g = lambda n: self.get_parameter(n).value
         self.g = g
@@ -169,7 +181,6 @@ class GraphSlam(Node):
         self.edges = []                  # (i, j, tipo)
         self.dist = [0.0]
         self.hist = deque(maxlen=600)    # /odom (t,x,y,th)
-        self.gt_hist = deque(maxlen=600)
         self.odom_stamp = None
         self.T_mo = gtsam.Pose2()
         self.n_lc = 0
@@ -185,14 +196,6 @@ class GraphSlam(Node):
         self.tfb = TransformBroadcaster(self)
         self.create_subscription(Odometry, '/odom', self.cb_odom, 50)
         self.create_subscription(LaserScan, '/scan', self.cb_scan, qos_profile_sensor_data)
-        src = g('gt_source')
-        if src == 'topic':
-            self.create_subscription(Odometry, g('gt_topic'), self.cb_gt_odom, 50)
-        elif src == 'model_states':
-            if ModelStates is None:
-                self.get_logger().error('gazebo_msgs non disponibile: ground truth assente')
-            else:
-                self.create_subscription(ModelStates, '/gazebo/model_states', self.cb_gt_ms, 10)
         self.pub_path = self.create_publisher(Path, '/slam/path', 1)
         self.pub_opath = self.create_publisher(Path, '/slam/odom_path', 1)
         self.pub_graph = self.create_publisher(MarkerArray, '/slam/graph', 1)
@@ -204,8 +207,8 @@ class GraphSlam(Node):
         self.create_timer(1.0, self.pub_debug)
         self.create_timer(g('map_period'), self.pub_occ)
         self.create_timer(g('log_period'), self.save_log)
-        self.get_logger().info('graph_slam avviato (use_sim_time=%s, gt_source=%s)' %
-                               (self.get_parameter('use_sim_time').value, g('gt_source')))
+        self.get_logger().info('graph_slam avviato (use_sim_time=%s, riferimento=odom)' %
+                               self.get_parameter('use_sim_time').value)
 
     # ---------- ingressi ----------
     def cb_odom(self, m):
@@ -214,25 +217,6 @@ class GraphSlam(Node):
         self.hist.append((t, p.position.x, p.position.y, yaw_from_q(p.orientation)))
         self.odom_stamp = m.header.stamp
         self.have_odom = True
-
-    def cb_gt_odom(self, m):
-        p = m.pose.pose
-        t = m.header.stamp.sec + m.header.stamp.nanosec * 1e-9
-        self.gt_hist.append((t, p.position.x, p.position.y, yaw_from_q(p.orientation)))
-
-    def cb_gt_ms(self, m):
-        names = list(m.name)
-        key = self.g('gt_name')
-        if key in names:
-            k = names.index(key)
-        else:
-            c = [i for i, n in enumerate(names) if key in n]
-            if not c:
-                return
-            k = c[0]
-        p = m.pose[k]
-        t = self.get_clock().now().nanoseconds * 1e-9
-        self.gt_hist.append((t, p.position.x, p.position.y, yaw_from_q(p.orientation)))
 
     def noisy_rel(self, rel):
         """Moto relativo rumoroso (odometry motion model rot1-trans-rot2, Thrun et al., Probabilistic
@@ -260,11 +244,8 @@ class GraphSlam(Node):
         return np.c_[r * np.cos(a) + self.g('lidar_x'), r * np.sin(a)]
 
     def ref_at(self, ts, O):
-        """Ground truth al tempo ts (o proxy odometrico se gt_source=odom)."""
-        if self.g('gt_source') == 'odom':
-            return (O.x(), O.y(), O.theta())
-        q = interp_hist(self.gt_hist, ts)
-        return q if q is not None else NAN3
+        """Riferimento (ground truth) = posa di /odom al keyframe."""
+        return (O.x(), O.y(), O.theta())
 
     def cb_scan(self, m):
         if not self.have_odom:
@@ -474,7 +455,7 @@ class GraphSlam(Node):
                   ultimo_tentativo_lc=self.last_lc,
                   step_ms=round(self.step_ms, 1), map_ms=round(self.map_ms, 1), percorso_m=round(self.dist[-1], 2),
                   ate_slam=round(ate_e, 4), ate_odom_grezza=round(ate_d, 4),
-                  riferimento=self.g('gt_source'))
+                  riferimento='odom')
         self.pub_status.publish(String(data=json.dumps(st)))
 
     def integrate_scan(self, i, lo=None):
@@ -568,7 +549,7 @@ class GraphSlam(Node):
         meta = dict(n_nodes=n, n_edges=len(self.edges), n_lc=self.n_lc, rejects=self.rej,
                     mean_step_ms=(self.step_sum / self.step_n) if self.step_n else None,
                     path_m=self.dist[-1], ate_slam_online=ate_e, ate_odom_online=ate_d,
-                    gt_source=self.g('gt_source'),
+                    gt_source='odom',
                     params={k: self.g(k) for k in self.pnames})
         with open(path + '.json', 'w') as f:
             json.dump(meta, f, indent=1)
