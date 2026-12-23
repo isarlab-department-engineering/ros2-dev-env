@@ -365,19 +365,6 @@ Se non compare nessuna riga vale il default `WORLD`; con `world` o `1` va bene, 
 **Esito:** accettato. Il rendering è stato verificato solo su scansioni sintetiche, quindi rifaccio le corse.  
 **Commit:** 5864553fb76bdaefc2e8e632b59bfef16144e5f7
 
-### [2026-12-20] - README completo
-**Tool:** Claude Sonnet 5.5
-
-**Prompt:**
-
-> ok ora scrivi il file README.md in modo che sia esaustivo e comprenda sia come riprodurre gli esperimenti sia l'esecuzione del test interattivo con il graph_slam_node sia script che come nodo ros
-
-**Risposta:** Claude ha scritto un README con preparazione, regole di `colcon build`, test interattivo con RViz e `/slam/status`, esperimenti passo passo, tabelle di topic e parametri, formato di CSV e JSON, problemi frequenti e limiti. Mi ha avvertito che i comandi non sono stati provati con ROS, Gazebo o Docker.
-
-**Codice proposto:** `README.md` completo (allegato). Limite noto: con piu' parametri in `SWEEPS` il grafico di sensibilita' va generato separatamente (usa il nome del primo tag).
-
-**Esito:** accettato. Il grafico di sensibilità con più parametri nello stesso `SWEEPS` non funziona, ma io ne uso uno solo.  
-**Commit:** <hash>
 
 ---
 
